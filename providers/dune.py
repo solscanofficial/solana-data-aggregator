@@ -10,9 +10,10 @@ from typing import Any, Dict, List, Optional
 import requests
 
 from metrics.defi import Defi, DefiMetricType
+from metrics.network import Network, NetworkMetricType
 from metrics.overview import Overview, OverviewMetricType
 from metrics.stablecoin import Stablecoin, StablecoinMetricType
-from providers.base import BaseProvider
+from providers.base import BaseProvider, defi_volume_rows, stablecoin_supply_rows
 
 
 class Dune(BaseProvider):
@@ -180,6 +181,42 @@ class Dune(BaseProvider):
                 ORDER BY 1
             """,
         },
+        # solana.transactions holds non-vote transactions only (votes are in
+        # solana.vote_transactions). Trino has no exact median. prices.day is
+        # the average of the day's hourly prices; wSOL and native SOL share it.
+        "overview_median_fee": {
+            "date_field": "block_date",
+            "value_field": "median_fee_usd",
+            "performance": "large",
+            "timeout": 3600,
+            "methodology": "Approximate median (approx_percentile) of the fee paid by non-vote transactions (successful and failed), converted from lamports to USD at the day's average SOL price.",
+            "sql": """
+                WITH fees AS (
+                    SELECT
+                        block_date,
+                        approx_percentile(fee, 0.5) AS median_fee_lamports
+                    FROM solana.transactions
+                    WHERE block_date BETWEEN DATE '{start_date}' AND DATE '{end_date}'
+                    GROUP BY block_date
+                ),
+                sol_price AS (
+                    SELECT
+                        DATE(timestamp) AS block_date,
+                        AVG(price) AS price_usd
+                    FROM prices.day
+                    WHERE blockchain = 'solana'
+                      AND symbol = 'SOL'
+                      AND DATE(timestamp) BETWEEN DATE '{start_date}' AND DATE '{end_date}'
+                    GROUP BY DATE(timestamp)
+                )
+                SELECT
+                    f.block_date,
+                    f.median_fee_lamports / 1e9 * p.price_usd AS median_fee_usd
+                FROM fees f
+                JOIN sol_price p ON p.block_date = f.block_date
+                ORDER BY f.block_date ASC
+            """,
+        },
         "overview_tx_count_total": {
             "date_field": "block_date",
             "value_field": "total_txns",
@@ -240,6 +277,19 @@ class Dune(BaseProvider):
                 SELECT
                     date AS block_date,
                     SUM(failed_non_vote_transactions) AS failed_txns
+                FROM solana.blocks
+                WHERE date BETWEEN DATE '{start_date}' AND DATE '{end_date}'
+                GROUP BY 1
+                ORDER BY block_date ASC
+            """,
+        },
+        "network_avg_tps": {
+            "date_field": "block_date",
+            "value_field": "avg_tps",
+            "sql": """
+                SELECT
+                    date AS block_date,
+                    CAST(SUM(total_non_vote_transactions) AS DOUBLE) / 86400 AS avg_tps
                 FROM solana.blocks
                 WHERE date BETWEEN DATE '{start_date}' AND DATE '{end_date}'
                 GROUP BY 1
@@ -307,6 +357,32 @@ class Dune(BaseProvider):
     }
 
     BASE_URL = "https://api.dune.com/api/v1"
+
+    # Same source as stablecoin_circulating_supply, split per token instead of summed.
+    STABLECOIN_SUPPLY_BY_TOKEN_SQL = """
+        SELECT
+            day,
+            token_address,
+            MAX(token_symbol) AS token_symbol,
+            SUM(circulating_supply_usd) AS circulating_supply_usd
+        FROM solana_team.stablecoins_solana_circulating_supply
+        WHERE day BETWEEN DATE '{start_date}' AND DATE '{end_date}'
+        GROUP BY day, token_address
+        ORDER BY day ASC
+    """
+
+    DEX_VOLUME_BY_APP_SQL = """
+        SELECT
+            block_date,
+            project,
+            SUM(amount_usd) AS volume_usd
+        FROM dex_solana.trades
+        WHERE block_month BETWEEN DATE_TRUNC('month', DATE '{start_date}') AND DATE '{end_date}'
+          AND block_time >= TIMESTAMP '{start_date}'
+          AND block_time < TIMESTAMP '{end_date}' + INTERVAL '1' DAY
+        GROUP BY 1, 2
+        ORDER BY 1 ASC
+    """
 
     def __init__(
         self,
@@ -397,6 +473,49 @@ class Dune(BaseProvider):
             result.append({"date": row_date, "value": float(value)})
         return result
 
+    def fetch_stablecoin_supply_by_token(
+        self, start_date: str, end_date: str
+    ) -> List[Dict[str, Any]]:
+        """Circulating supply (USD) per Solana stablecoin per day, both dates inclusive.
+
+        Returns {"date", "mint_address", "token", "value"} records; summing value
+        per date gives the stablecoin_circulating_supply metric.
+        """
+        raw_rows = self._run_sql(
+            self.STABLECOIN_SUPPLY_BY_TOKEN_SQL.format(
+                start_date=start_date, end_date=end_date
+            )
+        )
+        return stablecoin_supply_rows(
+            raw_rows,
+            date_field="day",
+            mint_field="token_address",
+            token_field="token_symbol",
+            value_field="circulating_supply_usd",
+            start_date=start_date,
+            end_date=end_date,
+        )
+
+    def fetch_dex_volume_by_app(
+        self, start_date: str, end_date: str
+    ) -> List[Dict[str, Any]]:
+        """DEX volume (USD) per app per day, both dates inclusive.
+
+        Returns {"date", "app_name", "value"} records, app_name being Dune's
+        project; summing value per date gives the defi_dex_volume metric.
+        """
+        raw_rows = self._run_sql(
+            self.DEX_VOLUME_BY_APP_SQL.format(start_date=start_date, end_date=end_date)
+        )
+        return defi_volume_rows(
+            raw_rows,
+            date_field="block_date",
+            app_field="project",
+            value_field="volume_usd",
+            start_date=start_date,
+            end_date=end_date,
+        )
+
     # -- BaseProvider interface ---------------------------------------------
 
     @property
@@ -405,7 +524,7 @@ class Dune(BaseProvider):
 
     def get_metric(
         self, metric: str, date: str, chain: str
-    ) -> Stablecoin | Overview | Defi | None:
+    ) -> Stablecoin | Overview | Defi | Network | None:
         """Fetch one metric value and return it as a typed metric model."""
         rows = self.fetch_rows(metric, date, date)
         if not rows:
@@ -419,6 +538,7 @@ class Dune(BaseProvider):
             "overview_fee_payers": OverviewMetricType.FEE_PAYERS,
             "overview_sol_price": OverviewMetricType.SOL_PRICE,
             "overview_fees": OverviewMetricType.FEES,
+            "overview_median_fee": OverviewMetricType.MEDIAN_FEE,
             "overview_tx_count_total": OverviewMetricType.TX_COUNT_TOTAL,
             "overview_tx_count_vote": OverviewMetricType.TX_COUNT_VOTE,
             "overview_non_vote_tx_count_success": OverviewMetricType.TX_COUNT_NON_VOTE_SUCCESS,
@@ -441,6 +561,16 @@ class Dune(BaseProvider):
         if metric in defi_metric_map:
             return Defi.from_metric_type(
                 metric_type=defi_metric_map[metric],
+                date=parsed_date,
+                value=value,
+            )
+
+        network_metric_map = {
+            "network_avg_tps": NetworkMetricType.AVG_TPS,
+        }
+        if metric in network_metric_map:
+            return Network.from_metric_type(
+                metric_type=network_metric_map[metric],
                 date=parsed_date,
                 value=value,
             )

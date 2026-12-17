@@ -3,16 +3,18 @@
 Collect and benchmark Solana on-chain metrics across multiple data providers.
 This project standardizes provider responses into typed models with unit and integration tests.
 
-## Backfill Requests 
-Please create a ticket in [issues](https://github.com/solana-foundation/solana-data-aggregator/issues). 
-
-Backflow requests are processed on the 1st of every month. 
-
-Prefix the with `[Backfill]` indicating the following: 
+## Backfill Requests
+Please open a [backfill request](https://github.com/solana-foundation/solana-data-aggregator/issues/new?template=backfill-request.yml) indicating the following:
 
 * Provider
 * Metric(s) and/or "All"
+* Date range
 * Reason
+
+Backfill requests are processed on the 1st of every month.
+
+## Default-On Requests
+If you believe a provider should be shown by default on [solana.com/data](https://solana.com/data), please open a [default-on request](https://github.com/solana-foundation/solana-data-aggregator/issues/new?template=default-on-request.yml).
 
 ## Requirements
 - Python 3.12+
@@ -21,7 +23,7 @@ Prefix the with `[Backfill]` indicating the following:
 
 ## Project Layout
 - `metrics/`: typed metric models and metadata mapping
-- `providers/`: provider interfaces (Allium, Artemis, Blockworks, DefiLlama, Dune, RWA, Solscan, Stakewiz, TokenTerminal, ValidatorsApp)
+- `providers/`: provider interfaces (Allium, Bitquery, Blockworks, DefiLlama, Dune, Envio, Goldsky, RWA, Solscan, Stakewiz, TokenTerminal, ValidatorsApp)
 - `tests/unit/`: isolated provider and model behavior tests
 - `tests/integration/`: live API integration tests
 - `tests/conftest.py`: shared pytest fixtures and test setup
@@ -79,7 +81,10 @@ python main.py
 python main.py --providers token_terminal --start 2026-06-15 --end 2026-06-15
 
 # Multiple providers, custom date range
-python main.py --providers artemis,dune --start 2026-06-09 --end 2026-06-15
+python main.py --providers allium,dune --start 2026-06-09 --end 2026-06-15
+
+# Only the metrics you changed
+python main.py --providers allium,token_terminal --metrics defi_dex_volume --start 2026-06-09 --end 2026-06-15
 ```
 
 Output files are written to `_output/<provider>.json`, with all metrics for that provider in a single file. Providers without a configured API key are skipped automatically.

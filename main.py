@@ -7,7 +7,8 @@ required env var are skipped automatically.
 
 Usage:
     python main.py
-    python main.py --providers artemis,dune --start 2026-06-09 --end 2026-06-15
+    python main.py --providers allium,dune --start 2026-06-09 --end 2026-06-15
+    python main.py --providers allium --metrics defi_dex_volume
     python main.py --methodology
 """
 
@@ -23,12 +24,13 @@ from typing import Any, Dict, List, Optional, Type
 from dotenv import load_dotenv
 
 from providers.allium import Allium
-from providers.artemis import Artemis
 from providers.base import BaseProvider
 from providers.blockworks import Blockworks
 from providers.defillama import DefiLlama
 from providers.dexpaprika import DexPaprika
 from providers.dune import Dune
+from providers.envio import Envio
+from providers.goldsky import Goldsky
 from providers.rwa import Rwa
 from providers.stakewiz import Stakewiz
 from providers.token_terminal import TokenTerminal
@@ -36,6 +38,7 @@ from providers.topledger import TopLedger
 from providers.uniblock import Uniblock
 from providers.validators_app import ValidatorsApp
 from providers.birdeye import Birdeye
+from providers.bitquery import Bitquery
 from providers.solscan import Solscan
 
 OUTPUT_DIR = Path(__file__).parent / "_output"
@@ -44,11 +47,12 @@ LOOKBACK_DAYS = 7
 # (cli name, class, required env var or None if no key needed)
 PROVIDER_REGISTRY: List[tuple[str, Type[BaseProvider], Optional[str]]] = [
     ("allium", Allium, "ALLIUM_API_KEY"),
-    ("artemis", Artemis, "ARTEMIS_API_KEY"),
     ("blockworks", Blockworks, "BLOCKWORKS_API_KEY"),
     ("defillama", DefiLlama, "DEFILLAMA_API_KEY"),
     ("dexpaprika", DexPaprika, None),
     ("dune", Dune, "DUNE_API_KEY"),
+    ("envio", Envio, None),
+    ("goldsky", Goldsky, "GOLDSKY_CLICKHOUSE_URL"),
     ("rwa", Rwa, "RWA_API_KEY"),
     ("solscan", Solscan, "SOLSCAN_API_KEY"),
     ("stakewiz", Stakewiz, None),
@@ -57,14 +61,20 @@ PROVIDER_REGISTRY: List[tuple[str, Type[BaseProvider], Optional[str]]] = [
     ("uniblock", Uniblock, "UNIBLOCK_API_KEY"),
     ("validators_app", ValidatorsApp, "VALIDATORS_APP_API_TOKEN"),
     ("birdeye", Birdeye, "BIRDEYE_API_KEY"),
+    ("bitquery", Bitquery, "BITQUERY_API_KEY"),
 ]
 
 
 def run_provider(
-    provider: BaseProvider, start_date: str, end_date: str
+    provider: BaseProvider,
+    start_date: str,
+    end_date: str,
+    metrics: Optional[set[str]] = None,
 ) -> Dict[str, Any]:
     results: Dict[str, Any] = {}
     for metric in provider.METRIC_MAP:
+        if metrics is not None and metric not in metrics:
+            continue
         try:
             results[metric] = provider.fetch_rows(metric, start_date, end_date)
         except Exception as exc:  # noqa: BLE001
@@ -95,7 +105,11 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--providers",
-        help="Comma-separated provider names to run (e.g. artemis,dune). Defaults to all providers with a configured key.",
+        help="Comma-separated provider names to run (e.g. allium,dune). Defaults to all providers with a configured key.",
+    )
+    parser.add_argument(
+        "--metrics",
+        help="Comma-separated metric keys to run (e.g. defi_dex_volume). Defaults to every metric the provider supports.",
     )
     parser.add_argument(
         "--start",
@@ -132,6 +146,10 @@ def main() -> None:
         else None
     )
 
+    metrics = (
+        {name.strip() for name in args.metrics.split(",")} if args.metrics else None
+    )
+
     if args.methodology:
         records = build_methodology()
         print(json.dumps(records, indent=2))
@@ -149,7 +167,12 @@ def main() -> None:
 
         print(f"Running {cli_name}...")
         provider = provider_cls()
-        results = run_provider(provider, start_date.isoformat(), end_date.isoformat())
+        results = run_provider(
+            provider, start_date.isoformat(), end_date.isoformat(), metrics
+        )
+        if not results:
+            print(f"  No requested metrics in {cli_name}, skipping")
+            continue
 
         out_path = OUTPUT_DIR / f"{cli_name}.json"
         out_path.write_text(json.dumps(results, indent=2, default=str))

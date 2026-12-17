@@ -10,9 +10,53 @@ from typing import Any, Dict, List, Optional
 import requests
 
 from metrics.defi import Defi, DefiMetricType
+from metrics.lending import Lending, LendingMetricType
+from metrics.network import Network, NetworkMetricType
 from metrics.overview import Overview, OverviewMetricType
+from metrics.rwa import Rwa, RwaMetricType
 from metrics.stablecoin import Stablecoin, StablecoinMetricType
-from providers.base import BaseProvider
+from providers.base import BaseProvider, defi_volume_rows, stablecoin_supply_rows
+
+# Solana mints of stablecoin derivatives: vault shares, lending receipts and
+# yield-bearing tokens (e.g. sUSDe, a staking vault over USDe, and USDKY).
+# Allium counts them as stablecoins; this follows Allium's suggested filter so
+# only plain native and bridged stablecoins are counted. Every stablecoin query
+# excludes them with `AND <mint column> NOT IN {excluded_mints}`.
+# The traits are read from the catalog, not deployments.stablecoin_type, which
+# only holds the outermost wrapper: sUSDe on Solana is "bridged" there.
+# Excluding matches (rather than keeping only registry rows) still counts a
+# token that is missing from the registry.
+# NULL addresses are dropped because NOT IN with a NULL matches no rows.
+EXCLUDED_STABLECOIN_MINTS_SQL = """(
+    SELECT d.address
+    FROM stablecoins.registry.deployments d
+    JOIN stablecoins.registry.catalog c ON c.product_id = d.product_id
+    WHERE d.chain = 'solana'
+      AND d.address IS NOT NULL
+      AND (
+        ARRAY_CONTAINS('vault_share'::VARIANT, c.stablecoin_traits)
+        OR ARRAY_CONTAINS('lending_receipt'::VARIANT, c.stablecoin_traits)
+        OR ARRAY_CONTAINS('yield_bearing'::VARIANT, c.stablecoin_traits)
+      )
+)"""
+
+
+def _solana_rwa_sql(column: str) -> str:
+    """Daily Solana sum of one rwa.metrics.overview_daily column across RWA tokens.
+
+    Allium's RWA set leaves out stablecoins and crypto-native tokens.
+    """
+    return f"""
+        SELECT
+            date,
+            SUM({column}) AS value
+        FROM rwa.metrics.overview_daily
+        WHERE chain = 'solana'
+          AND date >= DATE '{{start_date}}'
+          AND date < DATEADD('day', 1, DATE '{{end_date}}')
+        GROUP BY date
+        ORDER BY date
+    """
 
 
 class Allium(BaseProvider):
@@ -29,6 +73,7 @@ class Allium(BaseProvider):
                 FROM solana.stablecoins.supply_distribution_daily
                 WHERE date >= DATE '{start_date}'
                   AND date < DATEADD('day', 1, DATE '{end_date}')
+                  AND token_address NOT IN {excluded_mints}
                 GROUP BY ALL
                 ORDER BY date
             """,
@@ -43,6 +88,7 @@ class Allium(BaseProvider):
                 FROM solana.stablecoins.supply_distribution_daily
                 WHERE date >= DATE '{start_date}'
                   AND date < DATEADD('day', 1, DATE '{end_date}')
+                  AND token_address NOT IN {excluded_mints}
                 GROUP BY ALL
                 ORDER BY date
             """,
@@ -50,14 +96,15 @@ class Allium(BaseProvider):
         "stablecoin_transfer_volume": {
             "date_field": "day",
             "value_field": "volume_usd",
-            "methodology": "USD transfer volume, deduplicated and filtered per Visa methodology.",
+            "methodology": "USD value of all stablecoin transfers (raw, unfiltered).",
             "sql": """
             SELECT
                 DATE(block_timestamp) AS day,
                 SUM(usd_amount) AS volume_usd
-            FROM solana.assets.stablecoin_transfers
+            FROM solana.stablecoins.transfers
             WHERE block_timestamp >= DATE '{start_date}'
               AND block_timestamp < DATEADD('day', 1, DATE '{end_date}')
+              AND mint NOT IN {excluded_mints}
             GROUP BY 1
             ORDER BY 1
         """,
@@ -69,9 +116,10 @@ class Allium(BaseProvider):
             SELECT
                 DATE(block_timestamp) AS day,
                 COUNT(*) AS transfer_count
-            FROM solana.assets.stablecoin_transfers
+            FROM solana.stablecoins.transfers
             WHERE block_timestamp >= DATE '{start_date}'
               AND block_timestamp < DATEADD('day', 1, DATE '{end_date}')
+              AND mint NOT IN {excluded_mints}
             GROUP BY 1
             ORDER BY 1
         """,
@@ -80,21 +128,23 @@ class Allium(BaseProvider):
             "date_field": "day",
             "value_field": "active_addresses",
             "chunked": True,
-            "methodology": "Unique stablecoin transfer senders and receivers, excluding inorganic activity.",
+            "methodology": "Unique stablecoin transfer senders and receivers (raw, unfiltered).",
             "sql": """
             SELECT
                 day,
                 COUNT(DISTINCT address) AS active_addresses
             FROM (
                 SELECT DATE(block_timestamp) AS day, from_address AS address
-                FROM solana.assets.stablecoin_transfers
+                FROM solana.stablecoins.transfers
                 WHERE block_timestamp >= DATE '{start_date}'
                   AND block_timestamp < DATEADD('day', 1, DATE '{end_date}')
+                  AND mint NOT IN {excluded_mints}
                 UNION
                 SELECT DATE(block_timestamp) AS day, to_address AS address
-                FROM solana.assets.stablecoin_transfers
+                FROM solana.stablecoins.transfers
                 WHERE block_timestamp >= DATE '{start_date}'
                   AND block_timestamp < DATEADD('day', 1, DATE '{end_date}')
+                  AND mint NOT IN {excluded_mints}
             ) t
             GROUP BY day
             ORDER BY day
@@ -198,6 +248,21 @@ class Allium(BaseProvider):
                 ORDER BY day ASC
             """,
         },
+        "overview_median_fee": {
+            "date_field": "activity_date",
+            "value_field": "median_transaction_fees_usd",
+            "methodology": "Daily median transaction fee in USD, precomputed by Allium in solana.metrics.overview (values from 2026-11-01).",
+            "sql": """
+                SELECT
+                    activity_date,
+                    median_transaction_fees_usd
+                FROM solana.metrics.overview
+                WHERE activity_date >= '{start_date}'
+                  AND activity_date < DATEADD('day', 1, '{end_date}')
+                  AND median_transaction_fees_usd IS NOT NULL
+                ORDER BY 1 ASC
+            """,
+        },
         "stablecoin_count": {
             "date_field": "date",
             "value_field": "distinct_usd_stablecoins",
@@ -209,6 +274,7 @@ class Allium(BaseProvider):
                 WHERE currency = 'usd'
                   AND block_timestamp >= '{start_date}'
                   AND block_timestamp <  DATEADD('day', 1, '{end_date}')
+                  AND mint NOT IN {excluded_mints}
                 GROUP BY 1
                 ORDER BY 1 ASC
             """,
@@ -225,6 +291,20 @@ class Allium(BaseProvider):
                 WHERE activity_date >= '{start_date}'
                   AND activity_date < DATEADD('day', 1, '{end_date}')
                 ORDER BY 1 ASC
+            """,
+        },
+        "defi_dex_volume_unfiltered": {
+            "date_field": "activity_date",
+            "value_field": "dex_volume_usd",
+            "methodology": "USD value of all Solana spot DEX trades, with no wash-trading filter.",
+            "sql": """
+                SELECT
+                    activity_date,
+                    dex_volume_usd
+                FROM solana.metrics.overview
+                WHERE activity_date >= '{start_date}'
+                  AND activity_date < DATEADD('day', 1, '{end_date}')
+                ORDER BY activity_date ASC
             """,
         },
         "defi_dex_traders": {
@@ -270,6 +350,80 @@ class Allium(BaseProvider):
                 ORDER BY activity_date ASC
             """,
         },
+        "lending_total_deposits": {
+            "date_field": "activity_date",
+            "value_field": "total_deposits_usd",
+            "sql": """
+                SELECT
+                    activity_date,
+                    SUM(supplied_amount_usd) AS total_deposits_usd
+                FROM crosschain.metrics.lending_overview
+                WHERE chain = 'solana'
+                  AND activity_date >= '{start_date}'
+                  AND activity_date < DATEADD('day', 1, '{end_date}')
+                GROUP BY 1
+                ORDER BY 1 ASC
+            """,
+        },
+        "lending_utilization_rate": {
+            "date_field": "activity_date",
+            "value_field": "utilization_rate_pct",
+            "sql": """
+                SELECT
+                    activity_date,
+                    SUM(outstanding_loans_usd) / NULLIF(SUM(supplied_amount_usd), 0) * 100 AS utilization_rate_pct
+                FROM crosschain.metrics.lending_overview
+                WHERE chain = 'solana'
+                  AND activity_date >= '{start_date}'
+                  AND activity_date < DATEADD('day', 1, '{end_date}')
+                GROUP BY 1
+                ORDER BY 1 ASC
+            """,
+        },
+        "lending_total_borrowed": {
+            "date_field": "activity_date",
+            "value_field": "total_borrowed_usd",
+            "sql": """
+                SELECT
+                    activity_date,
+                    SUM(outstanding_loans_usd) AS total_borrowed_usd
+                FROM crosschain.metrics.lending_overview
+                WHERE chain = 'solana'
+                  AND activity_date >= '{start_date}'
+                  AND activity_date < DATEADD('day', 1, '{end_date}')
+                GROUP BY 1
+                ORDER BY 1 ASC
+            """,
+        },
+        "lending_protocol_count": {
+            "date_field": "activity_date",
+            "value_field": "number_of_protocols",
+            "sql": """
+                SELECT
+                    activity_date,
+                    COUNT(DISTINCT project) AS number_of_protocols
+                FROM crosschain.metrics.lending_overview
+                WHERE chain = 'solana'
+                  AND activity_date >= '{start_date}'
+                  AND activity_date < DATEADD('day', 1, '{end_date}')
+                GROUP BY 1
+                ORDER BY 1 ASC
+            """,
+        },
+        "network_avg_tps": {
+            "date_field": "activity_date",
+            "value_field": "avg_tps",
+            "methodology": "Non-vote transactions (successful + failed) per day divided by 86,400 seconds.",
+            "sql": """
+                SELECT
+                    activity_date,
+                    (success_non_voting_tx_count + failed_non_voting_tx_count) / 86400.0 AS avg_tps
+                FROM solana.metrics.overview
+                WHERE activity_date >= '{start_date}'
+                  AND activity_date < DATEADD('day', 1, '{end_date}')
+                ORDER BY activity_date ASC
+            """,
+        },
         "overview_compute_units": {
             "date_field": "date",
             "value_field": "avg_compute_units_per_block",
@@ -284,10 +438,56 @@ class Allium(BaseProvider):
                 ORDER BY 1
             """,
         },
+        # RWAs: tokenized real-world assets, excluding stablecoins
+        "rwa_total_value": {
+            "date_field": "date",
+            "value_field": "value",
+            "methodology": "Sum of market cap (price times supply) across the RWA tokens Allium tracks on Solana. Allium's RWA set leaves out stablecoins and crypto-native tokens, and tracks a different set of tokens than RWA.xyz, so the totals differ.",
+            "sql": _solana_rwa_sql("market_cap_usd"),
+        },
+        "rwa_holders": {
+            "date_field": "date",
+            "value_field": "value",
+            "methodology": "Sum of per-token holder counts (addresses with a non-zero balance) across Allium's Solana RWA tokens. A wallet holding several RWAs counts once per token.",
+            "sql": _solana_rwa_sql("holders"),
+        },
+        "rwa_transfer_volume": {
+            "date_field": "date",
+            "value_field": "value",
+            "methodology": "USD value of transfers of Allium's Solana RWA tokens that day, excluding mints and burns.",
+            "sql": _solana_rwa_sql("transfers_usd"),
+        },
     }
 
     BASE_URL = "https://api.allium.so/api/v1"
     SOL_TOKEN_ADDRESS = "So11111111111111111111111111111111111111112"
+
+    # Same source as stablecoin_circulating_supply, split per token instead of summed.
+    STABLECOIN_SUPPLY_BY_TOKEN_SQL = """
+        SELECT
+            date,
+            token_address,
+            MAX(token_symbol) AS token_symbol,
+            SUM(circulating_supply_usd) AS usd
+        FROM solana.stablecoins.supply_distribution_daily
+        WHERE date >= DATE '{start_date}'
+          AND date < DATEADD('day', 1, DATE '{end_date}')
+          AND token_address NOT IN {excluded_mints}
+        GROUP BY date, token_address
+        ORDER BY date
+    """
+
+    DEX_VOLUME_BY_APP_SQL = """
+        SELECT
+            block_timestamp::date AS date,
+            project,
+            SUM(usd_amount_adjusted) AS volume_usd
+        FROM solana.dex.trades_enriched
+        WHERE block_timestamp >= '{start_date}'
+          AND block_timestamp < DATEADD('day', 1, '{end_date}')
+        GROUP BY 1, 2
+        ORDER BY 1
+    """
 
     def __init__(self, *, api_key: Optional[str] = None) -> None:
         resolved_api_key = api_key or self._resolve_api_key()
@@ -337,7 +537,7 @@ class Allium(BaseProvider):
                 resp.raise_for_status()
                 return resp.json().get("data", [])
             except requests.exceptions.HTTPError as e:
-                if e.response.status_code in (503, 524) and attempt < retries - 1:
+                if e.response.status_code in (502, 503, 524) and attempt < retries - 1:
                     wait = 30 * (attempt + 1)
                     print(
                         f"  Timeout ({e.response.status_code}), retrying in {wait}s... "
@@ -386,6 +586,7 @@ class Allium(BaseProvider):
             sql = sql_template.format(
                 start_date=month_start.isoformat(),
                 end_date=month_end.isoformat(),
+                excluded_mints=EXCLUDED_STABLECOIN_MINTS_SQL,
             )
             print(f"  Chunk: {month_start} → {month_end}")
             all_rows.extend(self._run_sql(sql))
@@ -412,7 +613,11 @@ class Allium(BaseProvider):
             raw_rows = self._run_sql_chunked(config["sql"], start_date, end_date)
         else:
             raw_rows = self._run_sql(
-                config["sql"].format(start_date=start_date, end_date=end_date)
+                config["sql"].format(
+                    start_date=start_date,
+                    end_date=end_date,
+                    excluded_mints=EXCLUDED_STABLECOIN_MINTS_SQL,
+                )
             )
         for row in raw_rows:
             row_date = str(row.get(config["date_field"], ""))[:10]
@@ -424,9 +629,52 @@ class Allium(BaseProvider):
             result.append({"date": row_date, "value": float(value)})
         return result
 
+    def fetch_stablecoin_supply_by_token(
+        self, start_date: str, end_date: str
+    ) -> List[Dict[str, Any]]:
+        """Circulating supply (USD) per Solana stablecoin per day, both dates inclusive.
+
+        Returns {"date", "mint_address", "token", "value"} records; summing value
+        per date gives the stablecoin_circulating_supply metric.
+        """
+        # Monthly chunks keep each query under the Explorer's 10,000-row limit.
+        raw_rows = self._run_sql_chunked(
+            self.STABLECOIN_SUPPLY_BY_TOKEN_SQL, start_date, end_date
+        )
+        return stablecoin_supply_rows(
+            raw_rows,
+            date_field="date",
+            mint_field="token_address",
+            token_field="token_symbol",
+            value_field="usd",
+            start_date=start_date,
+            end_date=end_date,
+        )
+
+    def fetch_dex_volume_by_app(
+        self, start_date: str, end_date: str
+    ) -> List[Dict[str, Any]]:
+        """Wash-adjusted DEX volume (USD) per app per day, both dates inclusive.
+
+        Returns {"date", "app_name", "value"} records, app_name being Allium's
+        project; summing value per date gives the defi_dex_volume metric.
+        """
+        # Monthly chunks keep each scan of the trades table small.
+        raw_rows = self._run_sql_chunked(
+            self.DEX_VOLUME_BY_APP_SQL, start_date, end_date
+        )
+        return defi_volume_rows(
+            raw_rows,
+            date_field="date",
+            app_field="project",
+            value_field="volume_usd",
+            start_date=start_date,
+            end_date=end_date,
+        )
+
     def get_metric(
         self, metric: str, date: str, chain: str
-    ) -> Stablecoin | Overview | Defi | None:
+    ) -> Stablecoin | Overview | Defi | Lending | Network | Rwa | None:
         """Fetch one metric value and return it as a typed metric model."""
         rows = self.fetch_rows(metric, date, date)
         if not rows:
@@ -440,6 +688,7 @@ class Allium(BaseProvider):
             "overview_fee_payers": OverviewMetricType.FEE_PAYERS,
             "overview_sol_price": OverviewMetricType.SOL_PRICE,
             "overview_fees": OverviewMetricType.FEES,
+            "overview_median_fee": OverviewMetricType.MEDIAN_FEE,
             "overview_tx_count_total": OverviewMetricType.TX_COUNT_TOTAL,
             "overview_tx_count_vote": OverviewMetricType.TX_COUNT_VOTE,
             "overview_non_vote_tx_count_success": OverviewMetricType.TX_COUNT_NON_VOTE_SUCCESS,
@@ -455,6 +704,7 @@ class Allium(BaseProvider):
 
         defi_metric_map = {
             "defi_dex_volume": DefiMetricType.DEX_VOLUME,
+            "defi_dex_volume_unfiltered": DefiMetricType.DEX_VOLUME_UNFILTERED,
             "defi_dex_transactions": DefiMetricType.DEX_TRANSACTIONS,
             "defi_dex_traders": DefiMetricType.DEX_TRADERS,
             "defi_dex_count": DefiMetricType.DEX_COUNT,
@@ -462,6 +712,41 @@ class Allium(BaseProvider):
         if metric in defi_metric_map:
             return Defi.from_metric_type(
                 metric_type=defi_metric_map[metric],
+                date=parsed_date,
+                value=value,
+            )
+
+        lending_metric_map = {
+            "lending_total_deposits": LendingMetricType.TOTAL_DEPOSITS,
+            "lending_utilization_rate": LendingMetricType.UTILIZATION_RATE,
+            "lending_total_borrowed": LendingMetricType.TOTAL_BORROWED,
+            "lending_protocol_count": LendingMetricType.PROTOCOL_COUNT,
+        }
+        if metric in lending_metric_map:
+            return Lending.from_metric_type(
+                metric_type=lending_metric_map[metric],
+                date=parsed_date,
+                value=value,
+            )
+
+        network_metric_map = {
+            "network_avg_tps": NetworkMetricType.AVG_TPS,
+        }
+        if metric in network_metric_map:
+            return Network.from_metric_type(
+                metric_type=network_metric_map[metric],
+                date=parsed_date,
+                value=value,
+            )
+
+        rwa_metric_map = {
+            "rwa_total_value": RwaMetricType.TOTAL_VALUE,
+            "rwa_holders": RwaMetricType.HOLDERS,
+            "rwa_transfer_volume": RwaMetricType.TRANSFER_VOLUME,
+        }
+        if metric in rwa_metric_map:
+            return Rwa.from_metric_type(
+                metric_type=rwa_metric_map[metric],
                 date=parsed_date,
                 value=value,
             )
